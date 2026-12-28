@@ -1,0 +1,7 @@
+# OS and editor noise
+.DS_Store
+*.swp
+*~
+
+# Logs and local output
+*.log
