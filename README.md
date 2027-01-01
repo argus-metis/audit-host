@@ -4,11 +4,17 @@ A single-file, read-only Linux host and Docker security posture audit by
 [Argus Metis](https://argus-metis.com). It prints a colour-coded report of the
 things that most often expose a self-hosted VPS: public listeners, weak SSH
 settings, unexpected UID 0 accounts, cron and systemd persistence, linker
-preload hooks, missing automatic updates, a silently broken fail2ban jail, and
-Docker ports that ignore the host firewall.
+preload hooks, missing automatic updates, a silently broken fail2ban jail,
+Docker ports that ignore the host firewall, Docker Engine and containerd
+versions with outstanding fixes, and OpenSSH judged by the Ubuntu package
+version (USN) rather than its upstream version number.
 
 It modifies nothing, installs nothing, makes no outbound connections and sends
 no telemetry. Read it before you run it: the whole tool is one shell script.
+
+Version 1.1.0 (2027-01-01) adds the Docker Engine 29.8.2 floor for
+CVE-2026-92543, an `insecure-registries` warning, containerd checks against
+GHSA-mg9q-2m7w-vv47 and an Ubuntu 24.04 OpenSSH package/USN check.
 
 ## Quick start
 
@@ -34,8 +40,9 @@ runs, and checks that need privilege are reported as `[INFO]` instead of
 failing.
 
 Requirements: Bash 4+, and the usual coreutils, plus `procps` and `iproute2`
-for socket checks. `ssh`, `systemctl`, `fail2ban-client` and `docker` are used
-when present and skipped with an `[INFO]` line when absent. It was tested on
+for socket checks and `dpkg` on Debian/Ubuntu for OpenSSH package version
+comparison. `ssh`, `systemctl`, `fail2ban-client`, `docker`, `containerd` and
+`ctr` are used when present and skipped with an `[INFO]` line when absent. It was tested on
 Ubuntu 24.04; it should work on other systemd distributions, with the Ubuntu
 specific fail2ban notes applying only where that packaging is present.
 
@@ -74,9 +81,23 @@ Exit status:
 - `unattended-upgrades` package, APT configuration and service state.
 - fail2ban service state and the `sshd` jail, including the Ubuntu 24.04
   `ssh.service` versus `sshd.service` journalmatch problem.
-- Docker posture: `daemon.json` hardening, `docker` group membership, and
-  running containers for root user, privileged mode, host networking and
-  public port bindings.
+- Docker posture: `daemon.json` hardening (including a warning when
+  `insecure-registries` has entries), `docker` group membership, and running
+  containers for root user, privileged mode, host networking and public port
+  bindings.
+- Docker Engine version against the 29.8.2 floor for CVE-2026-92543 (a
+  registry TLS bypass that can leak `X-Registry-Auth`). With only the CLI
+  reachable, an old client is reported as a warning, since the engine may
+  differ.
+- containerd version against GHSA-mg9q-2m7w-vv47 (CVE-2026-156993; fixed in
+  2.4.4, 2.3.9 and 2.0.15 on their lines; checkpoint restore can run a host
+  binary). Reads `containerd --version`, `ctr --version`, Docker's
+  `containerd.io` package and distro package versions; other release lines are
+  reported as outside the advisory's ranges. Advises against checkpoint/restore.
+- OpenSSH server package version on Ubuntu 24.04 against the USN-8928-1
+  reference `1:9.6p1-3ubuntu13.20`, using `dpkg --compare-versions` so Ubuntu
+  backports are counted and the upstream `9.6p1` number is not misread as old.
+  Uses local package metadata and changelog only; no network calls.
 
 ## Sample output
 
@@ -84,12 +105,12 @@ Taken from a real run inside a clean Ubuntu 24.04 container with no SSH server,
 fail2ban or Docker installed (warnings are expected there):
 
 ```
-Argus Metis - host & Docker security posture audit (kit v1.0.0)
+Argus Metis - host & Docker security posture audit (kit v1.1.0)
 Read-only audit. Nothing is modified.
-Host: 63f017c6d524 | User: root (UID 0) | Time: 2026-12-28T02:37:56Z
+Host: 10b336d20c9a | User: root (UID 0) | Time: 2027-01-01T18:08:46Z
 
 == Listening TCP/UDP sockets ==
-[PASS] No TCP/UDP listeners on public addresses (loopback: 0, Tailscale-only: 0)
+[INFO] Neither ss nor netstat is available; listening-socket check skipped
 
 == SSH effective configuration ==
 [INFO] No OpenSSH server configuration found; SSH checks skipped
@@ -122,22 +143,27 @@ Host: 63f017c6d524 | User: root (UID 0) | Time: 2026-12-28T02:37:56Z
 [WARN] fail2ban is not installed (no automatic SSH brute-force banning)
 
 == Docker posture ==
-[WARN] /etc/docker/daemon.json is missing or unreadable; Docker runs with defaults (icc on, no log cap, no default no-new-privileges)
-[INFO] docker group exists with no members
-[INFO] Cannot query the Docker daemon as root (daemon not running, or user is not root and not in the docker group); container checks skipped
+[INFO] Docker is not installed; Docker checks skipped
+
+== containerd (GHSA-mg9q-2m7w-vv47) ==
+[INFO] containerd not detected (no containerd or ctr binary and no containerd package); containerd checks skipped
+[INFO] Advice: do not use checkpoint/restore (ctr checkpoint / ctr restore) with untrusted checkpoint images (GHSA-mg9q-2m7w-vv47)
 
 == Summary ==
 RESULT   COUNT
-PASS     5
-WARN     4
+PASS     4
+WARN     3
 FAIL     0
-INFO     9
+INFO     11
 
-Verdict: WARN - 4 warning(s) to review before go-live.
+Verdict: WARN - 3 warning(s) to review before go-live.
 ```
 
-With OpenSSH and fail2ban installed, the same run reports induced weak
-settings explicitly:
+With OpenSSH installed and weak settings induced, the same run reports them
+explicitly. The OpenSSH package line stays a PASS because the Ubuntu package
+has the backported fix; Docker and containerd lines come from the version
+checks added in 1.1.0 (this container has only the Docker CLI, version 29.1.3,
+and containerd 2.2.1):
 
 ```
 == SSH effective configuration ==
@@ -147,13 +173,23 @@ settings explicitly:
 [PASS] KbdInteractiveAuthentication no
 [PASS] PubkeyAuthentication yes
 [WARN] SSH port is 22 (OpenSSH default): move it to a non-default port (kit default 2222) to cut scanner noise
+[PASS] OpenSSH Ubuntu 24.04 package 1:9.6p1-3ubuntu13.20 is at or above the USN reference 1:9.6p1-3ubuntu13.20 (USN-8928-1; Ubuntu backports counted, upstream OpenSSH_9.6p1 is not compared directly)
+[INFO] Local package changelog (/usr/share/doc/openssh-server/changelog.Debian.gz) records the USN-8928-1 fixes (CVE-2026-106552 family)
+
+== Docker posture ==
+[WARN] Docker client version 29.1.3 is older than 29.8.2 (CVE-2026-92543). With no reachable daemon this may be the client only; run 'docker version' as root and upgrade the engine to 29.8.2 or newer
+
+== containerd (GHSA-mg9q-2m7w-vv47) ==
+[INFO] containerd 2.2.1 is outside the affected ranges of GHSA-mg9q-2m7w-vv47 (2.0 <2.0.15, 2.3 <2.3.9, 2.4 <2.4.4); confirm with your vendor before relying on it (source: containerd --version)
 ```
 
 ## Safety
 
 - Read-only. The script writes no files, changes no service and runs no
   firewall command. It only reads configuration and queries status commands.
-- No network calls. Everything is inspected locally.
+- No network calls. Everything is inspected locally; the OpenSSH check
+  compares the local package version with `dpkg` and reads the local package
+  changelog, and says when status needs checking against Ubuntu USNs.
 - No secrets printed. Key material, environment values and file contents are
   not echoed; only counts, paths, permissions and effective settings.
 - Root is needed only to read privileged paths and ask Docker about containers.
